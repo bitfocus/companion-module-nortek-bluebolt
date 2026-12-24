@@ -1,5 +1,3 @@
-const { Regex } = require("@companion-module/base");
-
 exports.updateActions = function () {
   var actions = {};
 
@@ -222,6 +220,7 @@ exports.updateActions = function () {
           type: "dropdown",
           id: "id_trigger_option",
           label: "Action",
+          default: "!GREEN_BUTTON",
           choices: [
             { id: "!GREEN_BUTTON", label: "Green Button" },
             { id: "!REBOOT_1", label: "Reboot 1" },

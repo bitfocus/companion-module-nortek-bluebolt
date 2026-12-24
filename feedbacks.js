@@ -1,8 +1,8 @@
-const { combineRgb, Regex } = require("@companion-module/base");
+const { combineRgb } = require("@companion-module/base");
 
 exports.updateFeedbacks = function () {
+  const feedbacks = {};
   if (this.model.variables) {
-    var feedbacks = {};
     if (this.model.variables.power === true) {
       if (this.model.banks > 0) {
         feedbacks[`powerStatus`] = {
@@ -169,7 +169,7 @@ exports.updateFeedbacks = function () {
               label: "Undervoltage Status",
               id: "option",
               choices: [
-                { id: "1", label: "Uvervoltage condition detected" },
+                { id: "1", label: "Undervoltage condition detected" },
                 { id: "0", label: "No Undervoltage condition detected" },
               ],
               default: "1",
@@ -302,6 +302,7 @@ exports.updateFeedbacks = function () {
         };
       }
     }
-    this.setFeedbackDefinitions(feedbacks);
   }
+  // Always set these, so changing to a model without any clears the old ones
+  this.setFeedbackDefinitions(feedbacks);
 };
