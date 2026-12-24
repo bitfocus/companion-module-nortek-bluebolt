@@ -13,6 +13,22 @@ const presets = require("./presets");
 const models = require("./models.json");
 const upgradeScripts = require("./upgrades");
 
+const PORTS = { udp: 57010, telnet: 23 };
+const DEFAULT_POLL_INTERVAL = 500;
+// A device is reported as disconnected after this many missed polls, but never
+// sooner than the minimum, so one slow or lost UDP reply doesn't change the status
+const MISSED_POLLS = 3;
+const MIN_REPLY_TIMEOUT = 3000;
+// A lost Telnet connection can stay open without any error, so check on the device
+// this often, and reconnect once this many checks in a row have gone unanswered
+const TELNET_CHECK = { interval: 10000, missed: 2 };
+
+// The text of the first <key> element in a parsed xml2js node, or undefined
+function textOf(value) {
+  const first = Array.isArray(value) ? value[0] : value;
+  return first !== null && typeof first === "object" ? first._ : first;
+}
+
 module.exports = class BlueBoltInstance extends InstanceBase {
   constructor(internal) {
     super(internal);
@@ -26,21 +42,7 @@ module.exports = class BlueBoltInstance extends InstanceBase {
   }
 
   async init(config) {
-    if (this.udp) {
-      this.udp.destroy();
-      delete this.udp;
-    }
-    if (this.telnet) {
-      this.telnet.destroy();
-      delete this.telnet;
-    }
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-    }
-
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-    }
+    this.closeConnection();
 
     this.config = config;
 
@@ -49,72 +51,156 @@ module.exports = class BlueBoltInstance extends InstanceBase {
     }
     this.model = models[this.config.model];
     this.varStates = {};
+    this.connected = false;
+    this.timedOut = false;
+    this.lastNetworkError = undefined;
 
     this.updateStatus(InstanceStatus.Connecting);
 
+    // Set these up first, so they always match the selected model
+    this.updateActions();
+    this.updateVariables();
+    this.updateFeedbacks();
+    this.updatePresets();
+
     if (this.config.host) {
       if (this.model.protocol == "udp") {
-        this.udp = new UDPHelper(this.config.host, 57010);
+        this.udp = new UDPHelper(this.config.host, PORTS.udp);
         this.udp.on("error", (err) => {
-          this.log("error", "Network error: " + err.message);
+          this.logNetworkError(err);
         });
 
-        this.udp.on("status_change", (status) => {
-          this.updateStatus(status);
+        this.udp.on("status_change", (status, message) => {
+          // An open UDP socket says nothing about the device. When polling, wait for a reply
+          if (status === InstanceStatus.Ok && this.config.pollingEnable) return;
+          this.connected = false; // so the next reply sets the status again
+          this.updateStatus(status, message);
         });
 
         // If we get data, thing should be good
         this.udp.on("data", (data) => {
           this.incomingDataUDP(data);
         });
-        if (this.config.pollingEnable) {
-          this.pollTimer = setInterval(
-            this.poll.bind(this),
-            this.config.pollingInterval,
+        if (!this.config.id) {
+          this.log(
+            "warn",
+            `No Device ID is set. ${this.model.label} expects its ${this.model.deviceID}`,
           );
         }
+        if (this.config.pollingEnable) {
+          this.lastReply = Date.now();
+          this.pollTimer = setInterval(
+            this.poll.bind(this),
+            this.pollInterval(),
+          );
+          this.poll();
+        }
       } else if (this.model.protocol == "telnet") {
-        this.telnet = new TelnetHelper(this.config.host, 23);
-
-        this.telnet.on("error", (err) => {
-          this.log("error", "Network error: " + err.message);
-        });
-
-        this.telnet.on("status_change", (status) => {
-          this.updateStatus(status);
-        });
-
-        // not yet supported
-        /*
-		this.telnet.on("data", (data) => {
-          this.incomingData(data)
-        });*/
-
-        this.telnet.on("iac", function (type, info) {
-          // tell remote we WONT do anything we're asked to DO
-          if (type == "DO") {
-            this.telnet.write(Buffer.from([255, 252, info]));
-          }
-
-          // tell the remote DONT do whatever they WILL offer
-          if (type == "WILL") {
-            this.telnet.write(Buffer.from([255, 254, info]));
-          }
-        });
+        this.answersQueries = false;
+        this.connectTelnet();
+        this.telnetTimer = setInterval(
+          this.checkTelnet.bind(this),
+          TELNET_CHECK.interval,
+        );
       } else {
         this.updateStatus(InstanceStatus.BadConfig);
       }
     } else {
-      this.updateStatus(InstanceStatus.BadConfig);
+      this.updateStatus(InstanceStatus.BadConfig, "Device IP is not set");
     }
-    this.updateActions();
-    this.updateVariables();
-    this.updateFeedbacks();
-    this.updatePresets();
   }
 
-  // When module gets deleted
-  async destroy() {
+  connectTelnet() {
+    this.telnet?.destroy();
+    this.telnet = new TelnetHelper(this.config.host, PORTS.telnet);
+    this.telnetConnecting = false;
+    this.missedChecks = 0;
+    this.telnetText = "";
+
+    this.telnet.on("error", (err) => {
+      this.logNetworkError(err);
+    });
+
+    this.telnet.on("status_change", (status, message) => {
+      if (status === InstanceStatus.Ok) {
+        this.lastNetworkError = undefined;
+        this.missedChecks = 0;
+        // After an outage, wait for an answer before showing it as connected
+        if (this.timedOut) return this.queryTelnet();
+      }
+      if (this.timedOut && status === InstanceStatus.Connecting) return;
+      this.updateStatus(status, message);
+    });
+
+    this.telnet.on("data", (data) => {
+      this.incomingDataTelnet(data);
+    });
+
+    this.telnet.on("iac", (type, info) => {
+      // tell remote we WONT do anything we're asked to DO
+      if (type == "DO") {
+        this.telnet.send(Buffer.from([255, 252, info]));
+      }
+
+      // tell the remote DONT do whatever they WILL offer
+      if (type == "WILL") {
+        this.telnet.send(Buffer.from([255, 254, info]));
+      }
+    });
+  }
+
+  queryTelnet() {
+    this.missedChecks++;
+    this.telnet.send("?POWERSTAT\r");
+  }
+
+  checkTelnet() {
+    if (this.telnet.isConnected) {
+      // Only a device that has answered this query before is expected to answer it
+      if (this.answersQueries && this.missedChecks >= TELNET_CHECK.missed) {
+        this.telnetTimedOut();
+      } else {
+        this.queryTelnet();
+      }
+    } else if (this.telnet.isConnecting && this.telnetConnecting) {
+      // Still connecting since the last check
+      this.telnetTimedOut();
+    }
+    this.telnetConnecting = this.telnet.isConnecting;
+  }
+
+  telnetTimedOut() {
+    if (this.answersQueries) {
+      if (!this.timedOut) this.log("warn", "No response, reconnecting");
+      this.timedOut = true;
+      this.updateStatus(InstanceStatus.Disconnected, "Connection timed out");
+    }
+    this.connectTelnet();
+  }
+
+  incomingDataTelnet(data) {
+    this.missedChecks = 0;
+    // A reply can be split across reads, so keep the end of the last one
+    this.telnetText = (this.telnetText + data.toString("latin1")).slice(-100);
+    if (/\$PWR *= *(NORMAL|\w*VOLTAGE|RECOVERY)/.test(this.telnetText)) {
+      this.answersQueries = true;
+    }
+    if (this.timedOut) {
+      this.timedOut = false;
+      this.updateStatus(InstanceStatus.Ok);
+    }
+  }
+
+  // Stop polling and close any open sockets
+  closeConnection() {
+    if (this.telnetTimer) {
+      clearInterval(this.telnetTimer);
+      delete this.telnetTimer;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      delete this.pollTimer;
+    }
     if (this.udp) {
       this.udp.destroy();
       delete this.udp;
@@ -123,20 +209,17 @@ module.exports = class BlueBoltInstance extends InstanceBase {
       this.telnet.destroy();
       delete this.telnet;
     }
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      delete this.pollTimer;
-    }
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      delete this.reconnectTimer;
-    }
-    this.log("info", "destroy" + this.id);
+  }
+
+  // When module gets deleted
+  async destroy() {
+    this.closeConnection();
+    this.log("debug", "destroy " + this.id);
   }
 
   async configUpdated(config) {
-    this.init(config);
-    this.log("info", "New config." + config.model);
+    this.log("info", "New config: " + config.model);
+    await this.init(config);
   }
 
   // Return config fields for web config
@@ -171,15 +254,16 @@ module.exports = class BlueBoltInstance extends InstanceBase {
         label: "Device Model",
         width: 6,
         required: true,
+        default: "m4000",
         choices: Object.values(models),
       },
       {
         type: "textinput",
         id: "host",
-        label: "Device IP",
+        label: "Device IP or hostname",
         width: 6,
         required: true,
-        regex: Regex.IP,
+        regex: Regex.HOSTNAME,
       },
       {
         type: "textinput",
@@ -203,7 +287,7 @@ module.exports = class BlueBoltInstance extends InstanceBase {
         width: 6,
         min: 100,
         max: 10000,
-        default: 500,
+        default: DEFAULT_POLL_INTERVAL,
         required: true,
       },
     ];
@@ -213,87 +297,112 @@ module.exports = class BlueBoltInstance extends InstanceBase {
     return Math.min(Math.max(value, min), max);
   }
 
+  // Log a network error once, rather than again on every poll
+  logNetworkError(err) {
+    if (err.message === this.lastNetworkError) return;
+    this.lastNetworkError = err.message;
+    this.log("error", "Network error: " + err.message);
+  }
+
+  pollInterval() {
+    const interval = Number(this.config.pollingInterval);
+    return this.clamp(interval || DEFAULT_POLL_INTERVAL, 100, 10000);
+  }
+
   poll() {
-    if (this.model.protocol == "udp") {
-      this.sendBlueBolt("<sendstatus/>", "pollCallback");
-      if (this.reconnectTimer) {
-        clearTimeout(this.reconnectTimer);
-      }
-      this.reconnectTimer = setTimeout(() => {
-        this.updateStatus(InstanceStatus.Disconnected, "Connection timed out");
-        this.connected = false;
-      }, this.config.pollingInterval ?? 500);
+    const timeout = Math.max(
+      this.pollInterval() * MISSED_POLLS,
+      MIN_REPLY_TIMEOUT,
+    );
+    // Report it once, until the next reply
+    if (!this.timedOut && Date.now() - this.lastReply > timeout) {
+      this.timedOut = true;
+      this.connected = false;
+      this.updateStatus(InstanceStatus.Disconnected, "Connection timed out");
     }
+    this.sendBlueBolt("<sendstatus/>", "pollCallback");
   }
 
   incomingDataUDP(data) {
-    parseString(data, (err, result) => {
-      if (result.device.ack[0].$.xid) {
-        var callback = result.device.ack[0].$.xid;
-        switch (callback) {
-          case "pollCallback":
-            this.pollCallback(result);
-            break;
-        }
-      }
+    let parseError, result;
+    // Only collect the result here: xml2js calls back again if the callback throws
+    parseString(data, (err, parsed) => {
+      parseError ??= err;
+      result = parsed;
     });
+    if (parseError || !result) {
+      this.log(
+        "debug",
+        `Ignored a reply that is not valid XML: ${parseError?.message ?? "empty"}`,
+      );
+      return;
+    }
+
+    switch (result.device?.ack?.[0]?.$?.xid) {
+      case "pollCallback":
+        this.pollCallback(result);
+        break;
+    }
   }
 
   pollCallback(data) {
-    if (this.reconnectTimer) {
-      this.log("debug", "Resetting poll timer");
-      clearTimeout(this.reconnectTimer);
+    this.lastReply = Date.now();
+    if (!this.connected) {
+      this.connected = true;
+      this.timedOut = false;
+      this.lastNetworkError = undefined;
       this.updateStatus(InstanceStatus.Ok);
     }
-    if (this.model.variables) {
-      if (this.model.variables.power === true) {
-        this.varStates.voltage = data.device.status[0].voltage[0];
-        this.varStates.amperage = data.device.status[0].amperage[0];
-        this.varStates.wattage = data.device.status[0].wattage[0];
-        this.varStates.pwrva = data.device.status[0].pwrva[0];
-        this.varStates.pwrfact = data.device.status[0].pwrfact[0];
-        if (this.model.banks > 0) {
-          for (let i = 0; i < this.model.banks; i++) {
-            this.varStates[`bank${i + 1}`] = data.device.status[0].outlet[i]._;
-          }
-        }
-        if (this.model.smartlink === true) {
-          this.varStates.remote = data.device.status[0].remote[0];
-          this.varStates.protok = data.device.status[0].protok[0];
-          this.varStates.smp = data.device.status[0].smp[0];
-          this.varStates.secok = data.device.status[0].secok[0];
-          this.varStates.overvolt = data.device.status[0].overvolt[0];
-          this.varStates.undervolt = data.device.status[0].undervolt[0];
-          this.varStates.pwrok = data.device.status[0].pwrok[0];
-          this.varStates.seqprog = data.device.status[0].seqprog[0];
-        } else {
-          this.varStates.seq = data.device.status[0].seq[0];
-          this.varStates.pwrcond = data.device.status[0].pwrcond[0];
-          this.varStates.wiringfault = data.device.status[0].wiringfault[0];
-        }
+
+    const status = data.device?.status?.[0];
+    if (!this.model.variables || !status || typeof status !== "object") return;
+
+    const keys = [];
+    if (this.model.variables.power === true) {
+      keys.push("voltage", "amperage", "wattage", "pwrva", "pwrfact");
+      if (this.model.smartlink === true) {
+        keys.push("remote", "protok", "smp", "secok");
+        keys.push("overvolt", "undervolt", "pwrok", "seqprog");
+      } else {
+        keys.push("seq", "pwrcond", "wiringfault");
       }
-      if (this.model.variables.trigger === true) {
-        this.varStates.triggersense = data.device.status[0].triggersense[0];
-        this.varStates.trigger = data.device.status[0].trigger[0];
+      for (let i = 0; i < this.model.banks; i++) {
+        const outlet = textOf(status.outlet?.[i]);
+        if (outlet !== undefined) this.varStates[`bank${i + 1}`] = outlet;
       }
-      this.setVariableValues(this.varStates);
-      this.checkAllFeedbacks();
     }
+    if (this.model.variables.trigger === true) {
+      keys.push("triggersense", "trigger");
+    }
+    // A value missing from the reply keeps its last known state
+    for (const key of keys) {
+      const value = textOf(status[key]);
+      if (value !== undefined) this.varStates[key] = value;
+    }
+
+    this.setVariableValues(this.varStates);
+    this.checkAllFeedbacks();
   }
 
   sendBlueBolt(cmd, cmdID) {
+    const connection = this.udp ?? this.telnet;
+    if (!connection) {
+      this.log("warn", "Command not sent: Device IP is not set");
+      return;
+    }
+
     if (this.model.protocol == "udp") {
-      if (cmdID) {
-        cmd = `<?xml version="1.0" ?><device class="${this.config.model}" id="${this.config.id}"><command xid="${cmdID}">${cmd}</command></device>\n`;
-      } else {
-        cmd = `<?xml version="1.0" ?><device class="${this.config.model}" id="${this.config.id}"><command>${cmd}</command></device>\n`;
-      }
+      const xid = cmdID ? ` xid="${cmdID}"` : "";
+      cmd = `<?xml version="1.0" ?><device class="${this.config.model}" id="${this.config.id ?? ""}"><command${xid}>${cmd}</command></device>\n`;
       this.udp.send(cmd);
-    } else if (this.model.protocol == "telnet") {
-      this.telnet.write(cmd + "\r");
+    } else if (!this.telnet.send(cmd + "\r")) {
+      this.log("warn", `Command not sent, device is not connected: ${cmd}`);
+      return;
     }
     this.log("debug", "Sent: " + cmd + " over " + this.model.protocol);
   }
 };
 
+module.exports.PORTS = PORTS;
+module.exports.TELNET_CHECK = TELNET_CHECK;
 module.exports.UpgradeScripts = upgradeScripts;

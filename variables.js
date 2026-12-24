@@ -1,6 +1,6 @@
 exports.updateVariables = function () {
+  const variables = {};
   if (this.model.variables) {
-    var variables = {};
     if (this.model.variables.power === true) {
       variables.voltage = { name: "Current Voltage" };
       variables.amperage = { name: "Current Amperage" };
@@ -33,6 +33,7 @@ exports.updateVariables = function () {
       variables.triggersense = { name: "Trigger Connected" };
       variables.trigger = { name: "Triggered" };
     }
-    this.setVariableDefinitions(variables);
   }
+  // Always set these, so changing to a model without any clears the old ones
+  this.setVariableDefinitions(variables);
 };

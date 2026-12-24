@@ -1,8 +1,16 @@
 # companion-module-nortek-bluebolt
 
-See [HELP.md](./HELP.md) and [LICENSE](./LICENSE)
+See [HELP.md](./companion/HELP.md) and [LICENSE](./LICENSE)
 
 Controls BlueBolt Compatible sequencers from Furman and Panamax
+
+**V2.4.3**
+
+- Fix M4315 Pro (Telnet) commands, which were not being sent
+- Fix crashes on unexpected UDP replies and Telnet negotiation
+- Fix the status changing between connected and disconnected when a device replies slowly
+- Accept hostnames as well as IP addresses
+- Clear old variables and feedbacks when changing to a model without them
 
 **V2.4.0**
 
