@@ -19,6 +19,9 @@ const DEFAULT_POLL_INTERVAL = 500;
 // sooner than the minimum, so one slow or lost UDP reply doesn't change the status
 const MISSED_POLLS = 3;
 const MIN_REPLY_TIMEOUT = 3000;
+// A lost Telnet connection can stay open without any error, so check on the device
+// this often, and reconnect once this many checks in a row have gone unanswered
+const TELNET_CHECK = { interval: 10000, missed: 2 };
 
 // The text of the first <key> element in a parsed xml2js node, or undefined
 function textOf(value) {
@@ -93,34 +96,12 @@ module.exports = class BlueBoltInstance extends InstanceBase {
           this.poll();
         }
       } else if (this.model.protocol == "telnet") {
-        this.telnet = new TelnetHelper(this.config.host, PORTS.telnet);
-
-        this.telnet.on("error", (err) => {
-          this.logNetworkError(err);
-        });
-
-        this.telnet.on("status_change", (status, message) => {
-          if (status === InstanceStatus.Ok) this.lastNetworkError = undefined;
-          this.updateStatus(status, message);
-        });
-
-        // not yet supported
-        /*
-		this.telnet.on("data", (data) => {
-          this.incomingData(data)
-        });*/
-
-        this.telnet.on("iac", (type, info) => {
-          // tell remote we WONT do anything we're asked to DO
-          if (type == "DO") {
-            this.telnet.send(Buffer.from([255, 252, info]));
-          }
-
-          // tell the remote DONT do whatever they WILL offer
-          if (type == "WILL") {
-            this.telnet.send(Buffer.from([255, 254, info]));
-          }
-        });
+        this.answersQueries = false;
+        this.connectTelnet();
+        this.telnetTimer = setInterval(
+          this.checkTelnet.bind(this),
+          TELNET_CHECK.interval,
+        );
       } else {
         this.updateStatus(InstanceStatus.BadConfig);
       }
@@ -129,8 +110,93 @@ module.exports = class BlueBoltInstance extends InstanceBase {
     }
   }
 
+  connectTelnet() {
+    this.telnet?.destroy();
+    this.telnet = new TelnetHelper(this.config.host, PORTS.telnet);
+    this.telnetConnecting = false;
+    this.missedChecks = 0;
+    this.telnetText = "";
+
+    this.telnet.on("error", (err) => {
+      this.logNetworkError(err);
+    });
+
+    this.telnet.on("status_change", (status, message) => {
+      if (status === InstanceStatus.Ok) {
+        this.lastNetworkError = undefined;
+        this.missedChecks = 0;
+        // After an outage, wait for an answer before showing it as connected
+        if (this.timedOut) return this.queryTelnet();
+      }
+      if (this.timedOut && status === InstanceStatus.Connecting) return;
+      this.updateStatus(status, message);
+    });
+
+    this.telnet.on("data", (data) => {
+      this.incomingDataTelnet(data);
+    });
+
+    this.telnet.on("iac", (type, info) => {
+      // tell remote we WONT do anything we're asked to DO
+      if (type == "DO") {
+        this.telnet.send(Buffer.from([255, 252, info]));
+      }
+
+      // tell the remote DONT do whatever they WILL offer
+      if (type == "WILL") {
+        this.telnet.send(Buffer.from([255, 254, info]));
+      }
+    });
+  }
+
+  queryTelnet() {
+    this.missedChecks++;
+    this.telnet.send("?POWERSTAT\r");
+  }
+
+  checkTelnet() {
+    if (this.telnet.isConnected) {
+      // Only a device that has answered this query before is expected to answer it
+      if (this.answersQueries && this.missedChecks >= TELNET_CHECK.missed) {
+        this.telnetTimedOut();
+      } else {
+        this.queryTelnet();
+      }
+    } else if (this.telnet.isConnecting && this.telnetConnecting) {
+      // Still connecting since the last check
+      this.telnetTimedOut();
+    }
+    this.telnetConnecting = this.telnet.isConnecting;
+  }
+
+  telnetTimedOut() {
+    if (this.answersQueries) {
+      if (!this.timedOut) this.log("warn", "No response, reconnecting");
+      this.timedOut = true;
+      this.updateStatus(InstanceStatus.Disconnected, "Connection timed out");
+    }
+    this.connectTelnet();
+  }
+
+  incomingDataTelnet(data) {
+    this.missedChecks = 0;
+    // A reply can be split across reads, so keep the end of the last one
+    this.telnetText = (this.telnetText + data.toString("latin1")).slice(-100);
+    if (/\$PWR *= *(NORMAL|\w*VOLTAGE|RECOVERY)/.test(this.telnetText)) {
+      this.answersQueries = true;
+    }
+    if (this.timedOut) {
+      this.timedOut = false;
+      this.updateStatus(InstanceStatus.Ok);
+    }
+  }
+
   // Stop polling and close any open sockets
   closeConnection() {
+    if (this.telnetTimer) {
+      clearInterval(this.telnetTimer);
+      delete this.telnetTimer;
+    }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       delete this.pollTimer;
@@ -338,4 +404,5 @@ module.exports = class BlueBoltInstance extends InstanceBase {
 };
 
 module.exports.PORTS = PORTS;
+module.exports.TELNET_CHECK = TELNET_CHECK;
 module.exports.UpgradeScripts = upgradeScripts;

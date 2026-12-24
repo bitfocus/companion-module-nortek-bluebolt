@@ -7,7 +7,7 @@
 - **Device ID**: the MAC address or serial number, as shown in the table. Not needed for the M4315 Pro.
 - **Polling (UDP Only)**: reads the device state for variables, feedback, presets and the Toggle action. It also lets the module detect a lost connection: the status shows Disconnected when nothing has been received for three polls, or 3 seconds if that is longer. Without polling, OK only means that commands can be sent.
 
-The M4315 Pro is controlled over Telnet. Variables and feedback aren't available for it.
+The M4315 Pro is controlled over Telnet. Variables and feedback aren't available for it. The module checks the connection every 10 seconds and reconnects if the device stops answering.
 
 **Available commands for Bluebolt** (Depends on module connected)
 

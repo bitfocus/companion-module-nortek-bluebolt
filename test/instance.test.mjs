@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Module as BlueBolt, assertDefinitionsAreValid, startModule } from './companion-host.mjs'
+import { badNetwork } from './bad-network.mjs'
 
 const cleanups = []
 afterEach(async () => {
@@ -209,6 +210,58 @@ test('Telnet option negotiation is refused', async () => {
 	await waitFor(() => received().length >= 6, 'negotiation')
 	// WONT echo, DONT suppress go ahead
 	assert.deepEqual([...received()], [255, 252, 1, 255, 254, 3])
+})
+
+// An M4315 behind a network that can fail, checked more often than usual
+async function connectM4315(answer) {
+	const { interval } = BlueBolt.TELNET_CHECK
+	BlueBolt.TELNET_CHECK.interval = 100
+	cleanups.push(() => (BlueBolt.TELNET_CHECK.interval = interval))
+	const received = []
+	const server = net.createServer((socket) => {
+		socket.on('error', () => {})
+		socket.on('data', (data) => {
+			received.push(data.toString())
+			if (answer && data.toString().includes('?POWERSTAT\r')) {
+				// Split, as it can be on a real network
+				socket.write('>$PWR = NOR')
+				setTimeout(() => socket.destroyed || socket.write('MAL\r\n>'), 5)
+			}
+		})
+	})
+	server.listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	cleanups.push(() => server.close())
+	const network = await badNetwork(server.address().port)
+	cleanups.push(() => network.close())
+	BlueBolt.PORTS.telnet = network.port
+	const t = createInstance()
+	await t.instance.init({ model: 'm4315', host: '127.0.0.1' })
+	await waitFor(() => t.statuses.at(-1) === 'ok', 'connection')
+	return { network, received, t }
+}
+
+test('a Telnet connection that goes silent is reopened', async () => {
+	const { network, received, t } = await connectM4315(true)
+	await sleep(500)
+	assert.equal(network.opened, 1)
+	network.freeze()
+	await waitFor(() => t.statuses.at(-1) === 'disconnected', 'the outage')
+	const shown = t.statuses.length
+	await waitFor(() => network.opened >= 4, 'several reconnect attempts')
+	assert.ok(t.statuses.slice(shown).every((status) => status === 'disconnected'))
+	assert.equal(t.logs.filter((l) => /No response/.test(l.message)).length, 1)
+	network.restore()
+	await waitFor(() => t.statuses.at(-1) === 'ok', 'recovery')
+	await t.actions.telnet_cmd_power.callback({ options: { id_bank: 2, id_power_option: 'ON' } })
+	await waitFor(() => received.join('').includes('!SWITCH 2 ON\r'), 'the command')
+})
+
+test('a Telnet device that never answers queries stays connected', async () => {
+	const { network, received, t } = await connectM4315(false)
+	await waitFor(() => received.join('').split('?POWERSTAT').length > 6, 'several checks')
+	assert.equal(network.opened, 1)
+	assert.equal(t.statuses.at(-1), 'ok')
 })
 
 test('commands without a connection are logged, not thrown', async () => {
