@@ -212,13 +212,64 @@ test('Telnet option negotiation is refused', async () => {
 	assert.deepEqual([...received()], [255, 252, 1, 255, 254, 3])
 })
 
-// An M4315 behind a network that can fail, checked more often than usual
-async function connectM4315(answer) {
+// Check on Telnet connections more often than usual
+function checkOften() {
 	const { interval } = BlueBolt.TELNET_CHECK
 	BlueBolt.TELNET_CHECK.interval = 100
 	cleanups.push(() => (BlueBolt.TELNET_CHECK.interval = interval))
+}
+
+test('a Telnet address that never answers is reported', async () => {
+	checkOften()
+	const { connect } = net.Socket.prototype
+	cleanups.push(() => (net.Socket.prototype.connect = connect))
+	let attempts = 0
+	net.Socket.prototype.connect = function () {
+		attempts++
+		return this
+	}
+	const t = createInstance()
+	await t.instance.init({ model: 'm4315', host: '127.0.0.1' })
+	await waitFor(() => attempts >= 4, 'several attempts')
+	assert.deepEqual([...new Set(t.statuses)], ['connecting', 'connection_failure'])
+	assert.equal(t.statuses.at(-1), 'connection_failure')
+	assert.equal(t.logs.filter((l) => /timed out/.test(l.message)).length, 1)
+	net.Socket.prototype.connect = connect
+	await fakeTelnet()
+	await waitFor(() => t.statuses.at(-1) === 'ok', 'the connection')
+})
+
+test('a command sent while the Telnet device is off is logged, not thrown', async () => {
+	const server = net.createServer().listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	BlueBolt.PORTS.telnet = server.address().port
+	server.close()
+	const t = createInstance()
+	await t.instance.init({ model: 'm4315', host: '127.0.0.1' })
+	await waitFor(() => t.logs.some((l) => /ECONNREFUSED/.test(l.message)), 'the refused connection')
+	await t.actions.telnet_cmd_power.callback({ options: { id_bank: 1, id_power_option: 'ON' } })
+	assert.match(t.logs.at(-1).message, /device is not connected/)
+})
+
+test('a Telnet connection the device closes is reopened once', async () => {
+	const { network, sockets, t } = await connectM4315(true)
+	await waitFor(() => t.instance.answersQueries, 'an answer')
+	sockets[0].end()
+	await waitFor(() => t.statuses.at(-1) === 'disconnected', 'the closed connection')
+	await waitFor(() => t.statuses.at(-1) === 'ok', 'the new connection')
+	await sleep(1500)
+	assert.equal(t.statuses.at(-1), 'ok')
+	assert.equal(network.opened, 2)
+	assert.ok(!t.logs.some((l) => /No response/.test(l.message)))
+})
+
+// An M4315 behind a network that can fail
+async function connectM4315(answer) {
+	checkOften()
 	const received = []
+	const sockets = []
 	const server = net.createServer((socket) => {
+		sockets.push(socket)
 		socket.on('error', () => {})
 		socket.on('data', (data) => {
 			received.push(data.toString())
@@ -238,7 +289,7 @@ async function connectM4315(answer) {
 	const t = createInstance()
 	await t.instance.init({ model: 'm4315', host: '127.0.0.1' })
 	await waitFor(() => t.statuses.at(-1) === 'ok', 'connection')
-	return { network, received, t }
+	return { network, received, sockets, t }
 }
 
 test('a Telnet connection that goes silent is reopened', async () => {
@@ -283,14 +334,19 @@ test('changing to a model without variables clears the old definitions', async (
 	assert.deepEqual(t.feedbacks, {})
 })
 
-test('a repeated network error is logged once', async () => {
+test('a network error is logged once while polling, and for every command otherwise', async () => {
 	await fakeUdp(() => undefined)
-	const t = createInstance()
-	await t.instance.init({ ...polled, pollingEnable: false })
-	for (let i = 0; i < 3; i++) {
-		t.instance.udp.emit('error', new Error('getaddrinfo ENOTFOUND'))
+	for (const [pollingEnable, expected] of [
+		[true, 1],
+		[false, 3],
+	]) {
+		const t = createInstance()
+		await t.instance.init({ ...polled, pollingEnable })
+		for (let i = 0; i < 3; i++) {
+			t.instance.udp.emit('error', new Error('getaddrinfo ENOTFOUND'))
+		}
+		assert.equal(t.logs.filter((l) => l.level === 'error').length, expected)
 	}
-	assert.equal(t.logs.filter((l) => l.level === 'error').length, 1)
 })
 
 test('the status recovers after a socket error', async () => {
@@ -303,7 +359,7 @@ test('the status recovers after a socket error', async () => {
 	await waitFor(() => t.statuses.at(-1) === 'ok', 'recovery')
 })
 
-const allModels = JSON.parse(await readFile(new URL('../models.json', import.meta.url), 'utf8'))
+const allModels = JSON.parse(await readFile(new URL('../src/models.json', import.meta.url), 'utf8'))
 
 // Start the module as Companion does
 async function startInCompanion(config) {

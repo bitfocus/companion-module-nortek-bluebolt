@@ -11,7 +11,6 @@ const variables = require("./variables");
 const feedbacks = require("./feedbacks");
 const presets = require("./presets");
 const models = require("./models.json");
-const upgradeScripts = require("./upgrades");
 
 const PORTS = { udp: 57010, telnet: 23 };
 const DEFAULT_POLL_INTERVAL = 500;
@@ -22,6 +21,7 @@ const MIN_REPLY_TIMEOUT = 3000;
 // A lost Telnet connection can stay open without any error, so check on the device
 // this often, and reconnect once this many checks in a row have gone unanswered
 const TELNET_CHECK = { interval: 10000, missed: 2 };
+const TELNET_RECONNECT_DELAY = 1000;
 
 // The text of the first <key> element in a parsed xml2js node, or undefined
 function textOf(value) {
@@ -111,6 +111,7 @@ module.exports = class BlueBoltInstance extends InstanceBase {
   }
 
   connectTelnet() {
+    clearTimeout(this.telnetReconnect);
     this.telnet?.destroy();
     this.telnet = new TelnetHelper(this.config.host, PORTS.telnet);
     this.telnetConnecting = false;
@@ -119,6 +120,16 @@ module.exports = class BlueBoltInstance extends InstanceBase {
 
     this.telnet.on("error", (err) => {
       this.logNetworkError(err);
+    });
+
+    // TelnetHelper reconnects by itself, but after the device closes the connection
+    // it no longer passes on what it receives, so replace it before it does
+    this.telnet.on("end", () => {
+      clearTimeout(this.telnetReconnect);
+      this.telnetReconnect = setTimeout(
+        () => this.connectTelnet(),
+        TELNET_RECONNECT_DELAY,
+      );
     });
 
     this.telnet.on("status_change", (status, message) => {
@@ -174,6 +185,12 @@ module.exports = class BlueBoltInstance extends InstanceBase {
       if (!this.timedOut) this.log("warn", "No response, reconnecting");
       this.timedOut = true;
       this.updateStatus(InstanceStatus.Disconnected, "Connection timed out");
+    } else {
+      this.logNetworkError(new Error("Connection timed out"));
+      this.updateStatus(
+        InstanceStatus.ConnectionFailure,
+        "Connection timed out",
+      );
     }
     this.connectTelnet();
   }
@@ -193,6 +210,7 @@ module.exports = class BlueBoltInstance extends InstanceBase {
 
   // Stop polling and close any open sockets
   closeConnection() {
+    clearTimeout(this.telnetReconnect);
     if (this.telnetTimer) {
       clearInterval(this.telnetTimer);
       delete this.telnetTimer;
@@ -297,9 +315,11 @@ module.exports = class BlueBoltInstance extends InstanceBase {
     return Math.min(Math.max(value, min), max);
   }
 
-  // Log a network error once, rather than again on every poll
+  // Log an error once when it repeats by itself, on every poll or reconnect.
+  // Without those, each error comes from a command the user sent, so log them all
   logNetworkError(err) {
-    if (err.message === this.lastNetworkError) return;
+    const automatic = this.pollTimer || this.telnet;
+    if (automatic && err.message === this.lastNetworkError) return;
     this.lastNetworkError = err.message;
     this.log("error", "Network error: " + err.message);
   }
@@ -395,7 +415,7 @@ module.exports = class BlueBoltInstance extends InstanceBase {
       const xid = cmdID ? ` xid="${cmdID}"` : "";
       cmd = `<?xml version="1.0" ?><device class="${this.config.model}" id="${this.config.id ?? ""}"><command${xid}>${cmd}</command></device>\n`;
       this.udp.send(cmd);
-    } else if (!this.telnet.send(cmd + "\r")) {
+    } else if (!this.telnet.isConnected || !this.telnet.send(cmd + "\r")) {
       this.log("warn", `Command not sent, device is not connected: ${cmd}`);
       return;
     }
@@ -405,4 +425,3 @@ module.exports = class BlueBoltInstance extends InstanceBase {
 
 module.exports.PORTS = PORTS;
 module.exports.TELNET_CHECK = TELNET_CHECK;
-module.exports.UpgradeScripts = upgradeScripts;
