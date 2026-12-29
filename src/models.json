@@ -20,7 +20,8 @@
         "deviceID": "MAC Address",
         "variables": {
             "power": true,
-            "trigger": false
+            "trigger": false,
+            "bankPower": true
         }
     },
     "m4315": {

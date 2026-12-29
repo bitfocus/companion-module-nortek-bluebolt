@@ -365,6 +365,32 @@ module.exports = class BlueBoltInstance extends InstanceBase {
     }
   }
 
+  // Some models measure each bank on its own. Returns those values, and the total of all banks
+  bankPower(status) {
+    const values = {};
+    const total = (key) => {
+      const banks = (status[key] ?? []).map((node, i) => {
+        const value = textOf(node);
+        if (value !== undefined)
+          values[`${key}_bank${node.$?.id ?? i + 1}`] = value;
+        return Number(value);
+      });
+      const sum = banks.reduce((a, b) => a + b, 0);
+      if (banks.length === 0 || !Number.isFinite(sum)) return undefined;
+      values[key] = sum.toFixed(2);
+      return sum;
+    };
+    total("amperage");
+    const watts = total("wattage");
+    const va = total("pwrva");
+    total("pwrfact");
+    // Power factors can't be added up
+    delete values.pwrfact;
+    if (watts !== undefined && va !== undefined)
+      values.pwrfact = (va > 0 ? watts / va : 0).toFixed(2);
+    return values;
+  }
+
   pollCallback(data) {
     this.lastReply = Date.now();
     if (!this.connected) {
@@ -379,7 +405,12 @@ module.exports = class BlueBoltInstance extends InstanceBase {
 
     const keys = [];
     if (this.model.variables.power === true) {
-      keys.push("voltage", "amperage", "wattage", "pwrva", "pwrfact");
+      keys.push("voltage");
+      if (this.model.variables.bankPower === true) {
+        Object.assign(this.varStates, this.bankPower(status));
+      } else {
+        keys.push("amperage", "wattage", "pwrva", "pwrfact");
+      }
       if (this.model.smartlink === true) {
         keys.push("remote", "protok", "smp", "secok");
         keys.push("overvolt", "undervolt", "pwrok", "seqprog");

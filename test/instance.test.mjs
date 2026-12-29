@@ -137,6 +137,42 @@ test('SmartLink models read their own status fields', async () => {
 	assert.equal(t.variables.seq, undefined)
 })
 
+test('an SM3 reports the power of each bank, and the total', async () => {
+	// From a real SM3 Pro, with a load added to the first bank
+	const banks = [
+		['0.50', '45.00', '60.00', '0.75'],
+		['0.02', '0.00', '2.89', '0.00'],
+	]
+		.map(
+			([a, w, va, pf], i) =>
+				`<amperage id='${i + 1}'>${a}</amperage><wattage id='${i + 1}'>${w}</wattage><pwrva id='${i + 1}'>${va}</pwrva><pwrfact id='${i + 1}'>${pf}</pwrfact>`,
+		)
+		.join('')
+	await fakeUdp(
+		() =>
+			`<?xml version="1.0" ?><device class="sm3" id="1"><status time='1798579849'><voltage>119.65</voltage><voltpeak time='0'>0.00</voltpeak>${banks}<seq>0</seq><pwrcond>0</pwrcond><wiringfault>0</wiringfault><outlet id='1'>1</outlet><outlet id='2'>1</outlet></status><ack xid="pollCallback"/></device>`,
+	)
+	const t = await startInCompanion({ ...polled, model: 'sm3' })
+	await waitFor(() => t.variables.voltage === '119.65', 'variables')
+	const expected = {
+		amperage: '0.52',
+		wattage: '45.00',
+		pwrva: '62.89',
+		pwrfact: '0.72',
+		amperage_bank1: '0.50',
+		amperage_bank2: '0.02',
+		wattage_bank1: '45.00',
+		wattage_bank2: '0.00',
+		pwrva_bank1: '60.00',
+		pwrva_bank2: '2.89',
+		pwrfact_bank1: '0.75',
+		pwrfact_bank2: '0.00',
+		bank1: '1',
+		bank2: '1',
+	}
+	for (const [id, value] of Object.entries(expected)) assert.equal(t.variables[id], value, id)
+})
+
 test('unexpected UDP replies are ignored', async () => {
 	await fakeUdp(() => undefined)
 	const t = createInstance()

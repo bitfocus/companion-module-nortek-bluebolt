@@ -29,6 +29,7 @@ The M4315 Pro is controlled over Telnet. Variables and feedback aren't available
 - Current Wattage
 - Current VA
 - Current Power Factor
+- Amperage, Wattage, VA and Power Factor of each bank (SM3 Pro)
 - Bank Power Status
 - Remote Sensing
 - Surge Protection OK
