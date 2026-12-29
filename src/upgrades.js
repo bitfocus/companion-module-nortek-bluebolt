@@ -25,17 +25,11 @@ module.exports = [
     };
 
     for (const feedback of props.feedbacks) {
-      if (feedback.feedbackId === "bank1") {
+      // Each bank had its own feedback, without an option for the bank
+      const oldBank = /^bank([123])$/.exec(feedback.feedbackId)?.[1];
+      if (oldBank) {
         feedback.feedbackId = "powerStatus";
-        feedback.options.bank = setOptionValue(feedback.options.bank, 1);
-        changes.updatedFeedbacks.push(feedback);
-      } else if (feedback.feedbackId === "bank2") {
-        feedback.feedbackId = "powerStatus";
-        feedback.options.bank = setOptionValue(feedback.options.bank, 2);
-        changes.updatedFeedbacks.push(feedback);
-      } else if (feedback.feedbackId === "bank3") {
-        feedback.feedbackId = "powerStatus";
-        feedback.options.bank = setOptionValue(feedback.options.bank, 3);
+        feedback.options.bank = { isExpression: false, value: Number(oldBank) };
         changes.updatedFeedbacks.push(feedback);
       } else if (
         feedback.feedbackId === "powerStatus" &&
