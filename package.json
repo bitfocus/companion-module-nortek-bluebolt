@@ -1,7 +1,7 @@
 {
 	"name": "nortek-bluebolt",
-	"version": "2.4.3",
-	"main": "index.js",
+	"version": "2.4.4",
+	"main": "src/index.mjs",
 	"scripts": {
 		"format": "prettier -w .",
 		"test": "node --test --test-force-exit \"test/*.test.*js\"",

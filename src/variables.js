@@ -12,6 +12,18 @@ exports.updateVariables = function () {
           variables[`bank${i + 1}`] = {
             name: `Bank ${i + 1} Status`,
           };
+          if (this.model.variables.bankPower === true) {
+            variables[`amperage_bank${i + 1}`] = {
+              name: `Bank ${i + 1} Amperage`,
+            };
+            variables[`wattage_bank${i + 1}`] = {
+              name: `Bank ${i + 1} Wattage`,
+            };
+            variables[`pwrva_bank${i + 1}`] = { name: `Bank ${i + 1} VA` };
+            variables[`pwrfact_bank${i + 1}`] = {
+              name: `Bank ${i + 1} Power Factor`,
+            };
+          }
         }
       }
       if (this.model.smartlink === true) {

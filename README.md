@@ -4,6 +4,14 @@ See [HELP.md](./companion/HELP.md) and [LICENSE](./LICENSE)
 
 Controls BlueBolt Compatible sequencers from Furman and Panamax
 
+**V2.4.4**
+
+- Fix feedbacks saved by old versions not being converted in the released module
+- Log every command that fails to send when polling is off, instead of only the first
+- Show an error when an M4315 Pro can't be reached, instead of staying on Connecting
+- Reconnect to an M4315 Pro only once after it closes the connection
+- Show the power readings of an SM3 Pro as numbers, with a total and separate variables for each bank
+
 **V2.4.3**
 
 - Fix M4315 Pro (Telnet) commands, which were not being sent
